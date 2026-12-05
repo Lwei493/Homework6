@@ -511,19 +511,19 @@ source("ps06q3.R")
 ## a.
 ### Standardize predictors within each country
 ```{r}
-df$prior_gpa_z <- ave(
+df$prior_gpa_z <- stats::ave(
   df$prior_gpa,
   df$country,
   FUN = function(x) as.numeric(scale(x))
 )
 
-df$forum_posts_z <- ave(
+df$forum_posts_z <- stats::ave(
   df$forum_posts,
   df$country,
   FUN = function(x) as.numeric(scale(x))
 )
 
-df$quiz_attempts_z <- ave(
+df$quiz_attempts_z <- stats::ave(
   df$quiz_attempts,
   df$country,
   FUN = function(x) as.numeric(scale(x))
