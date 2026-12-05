@@ -56,6 +56,13 @@ double C_skewness(NumericVector x) {
 performs the same calculation using base R
 
 ```{r}
+#' R_skewness
+#'
+#'This function calculates sample skewness using the second and third central moments.
+#'
+#' @param x A numeric vector containing the sample observations.
+#'
+#' @returns A numeric scalar representing the sample skewness.
 R_skewness <- function(x) {
   n <- length(x)     ## sample size
   
@@ -104,7 +111,7 @@ bench_results <- microbenchmark(
   
   C_1e6 = C_skewness(vec_6),
   R_1e6 = R_skewness(vec_6),
-  times = 100,             ## run each group 20 times
+  times = 100,             ## run each group 100 times
   setup = set.seed(506),
   control = list(order = "inorder")   ## Keep execution order fixed for consistency
 )
@@ -121,11 +128,11 @@ The results are reported in the table (unit: microseconds). The table shows that
 
 ### Answer:
 
-Rcpp significantly improves computational performance in this example. Based on the benchmark results:
+Rcpp substantially improves computational performance in this example. Based on the benchmark results, `C_skewness()` is consistently faster than `R_skewness()`, and its relative performance advantage becomes more pronounced as the vector length increases.
 
-The advantage changes with the vector length. The advantage becomes more pronounced as the vector length increases.
+For small vectors, the fixed overhead of calling an Rcpp function may offset some of the performance gains. For larger vectors, R's vectorized operations, such as `x - mean_x` and subsequent exponentiation, create large temporary intermediate vectors, increasing both execution time and memory usage.
 
-The reason is that for small vectors (10\^3), the fixed overhead of calling an Rcpp function and passing data offsets some of the performance gains. However, for large vectors (10\^6), R's vectorized operations (e.g., x - mean_x) create multiple large temporary intermediate vectors in memory, which consumes significant time and memory. The C++ for loop, on the other hand, computes elements in-place without allocating large additional memory, making it much more efficient for large datasets.
+In contrast, the C++ implementation computes the central moments directly using loops without allocating large temporary vectors. This reduces memory allocation overhead and makes the Rcpp implementation more computationally efficient for large vectors.
 
 # Problem 2
 
@@ -134,6 +141,7 @@ The reason is that for small vectors (10\^3), the fixed overhead of calling an R
 ```{r}
 library(parallel)
 library(ggplot2)
+library(microbenchmark)
 ```
 
 ## a. Define the bootstrapWaldCI class and related methods
@@ -164,48 +172,89 @@ setClass(
 
 ```{r}
 #' bootstrapEstimates
+#' 
+#' This function performs bootstrap resampling and calculates an estimate 
+#' for each bootstrap sample using either serial or parallel computation.
 #'
 #' @param data A data frame containing the data to be resampled.
-#' @param func
-#' @param reps 
+#' @param func A function that takes a data frame and returns one numeric scalar.
+#' @param reps An integer specifying the number of bootstrap replications.
 #' @param compute setial or parallel
 #'
 #' @returns A numeric vector of length \code{reps} containing the calculated bootstrap estimates.
 bootstrapEstimates <- function(data, func, reps, compute) {
 
+  ## Check the input arguments
+  if (!is.data.frame(data)) {stop("data must be a data.frame.")}
+
+  if (!is.function(func)) {stop("func must be a function.")}
+
+  if (length(reps) != 1 | is.na(reps) | reps < 1 | reps != as.integer(reps)) {
+    stop("reps must be a positive integer.")
+    }
+
+  if (!compute %in% c("serial", "parallel")) {
+    stop("compute must be either 'serial' or 'parallel'.")
+    }
+
   n <- nrow(data)
 
-  # Define one bootstrap replication
-  one_boot <- function(i, data, func, n) {
+  if (n < 1) {
+    stop("data must contain at least one row.")
+  }
 
-    # Randomly sample rows with replacement
+  ## Function for one bootstrap replication
+  one_boot <- function(i) {
+
+    ## Sample rows with replacement
     index <- sample(seq_len(n), size = n, replace = TRUE)
 
     boot_data <- data[index, , drop = FALSE]
 
-    # Apply the supplied function
-    func(boot_data)
+    ## Calculate the estimate
+    estimate <- func(boot_data)
+
+    ## Make sure the function returns one numeric value
+    if (!is.numeric(estimate) | length(estimate) != 1) {
+      stop("func must return one numeric scalar.")
+    }
+
+    as.numeric(estimate)
   }
 
   if (compute == "serial") {
 
-    # Serial computation
-    estimates <- unlist(lapply(seq_len(reps),  one_boot, data = data, func = func, n = n))
+    ## Serial computation
+    estimates <- unlist(
+      lapply(seq_len(reps), one_boot),
+      use.names = FALSE
+    )
 
   } else {
 
-    # Parallel computation using sockets
-    cl <- makeCluster(max(1, detectCores() - 1))
+    ## Parallel computation
+    n_cores <- detectCores()
 
-    # Stop the cluster after computation
-    on.exit(stopCluster(cl))
+    if (is.na(n_cores)) {
+      n_cores <- 2
+    }
 
-    # Set independent random number streams
+    n_workers <- max(1, n_cores - 1)
+
+    cl <- makeCluster(n_workers)
+
+    ## Always stop the cluster after computation
+    on.exit(stopCluster(cl), add = TRUE)
+
+    ## Set random number streams for reproducibility
     clusterSetRNGStream(cl)
 
-    # Perform bootstrap in parallel
-    estimates <- unlist(parLapply(cl, seq_len(reps), one_boot, data = data, func = func, n = n))
-    }
+    ## Perform bootstrap in parallel
+    estimates <- unlist(
+      parLapply(cl, seq_len(reps), one_boot),
+      use.names = FALSE
+    )
+  }
 
   return(as.numeric(estimates))
 }
@@ -215,58 +264,82 @@ bootstrapEstimates <- function(data, func, reps, compute) {
 
 ```{r}
 #' makeBootstrapCI
+#' 
+#' This function performs bootstrap resampling and constructs a Wald confidence interval 
+#' based on the bootstrap estimates.
 #'
-#' @param func 
-#' @param data 
+#' @param func A function that takes a data frame and returns one numeric scalar.
+#' @param data A data frame containing the original observations.
 #' @param reps An integer specifying the number of bootstrap replications. Defaults to 100.
 #' @param level A numeric value specifying the confidence level. Defaults to 0.95.
 #' @param compute setial or parallel
 #'
 #' @returns An S4 object of class bootstrapWaldCI containing the confidence interval bounds, level, mean, standard error, original data, function used, number of replications, computation method, and the raw bootstrap estimates.
 makeBootstrapCI <- function(func, data, reps = 100, level = 0.95, compute = "serial") {
-  
-  ## Perform bootstrap to get estimates
+
+  ## Check the input arguments
+  if (!is.data.frame(data)) {stop("data must be a data.frame.")}
+
+  if (!is.function(func)) {stop("func must be a function.")}
+
+  if (length(level) != 1 | is.na(level) | level <= 0 | level >= 1) {
+    stop("level must be between 0 and 1.")
+    }
+
+  if (!compute %in% c("serial", "parallel")) {
+    stop("compute must be either 'serial' or 'parallel'.")
+    }
+
+  ## Perform bootstrap estimation
   estimates <- bootstrapEstimates(
     data = data,
     func = func,
     reps = reps,
     compute = compute
   )
-  
+
   ## Remove non-finite estimates
   estimates <- estimates[is.finite(estimates)]
-  
-  ## Calculate Wald confidence interval bounds (mean ± z * se)
+
+  ## Check the number of valid estimates
+  if (length(estimates) < 2) {
+    stop("At least two valid bootstrap estimates are required.")
+    }
+
+  ## Calculate the bootstrap mean and standard error
   boot_mean <- mean(estimates)
-  boot_se   <- sd(estimates)
-  z_val <- qnorm(1 - (1 - level) / 2) 
-  
-  ci_lb <- boot_mean - z_val * boot_se
-  ci_ub <- boot_mean + z_val * boot_se
-  
-  ## Construct the parent waldCI object
+  boot_se <- sd(estimates)
+
+  ## Calculate the critical value
+  z_value <- qnorm(1 - (1 - level) / 2)
+
+  ## Calculate Wald confidence interval bounds
+  ci_lb <- boot_mean - z_value * boot_se
+  ci_ub <- boot_mean + z_value * boot_se
+
+  ## Create the parent waldCI object
   parent_ci <- waldCI(
     level = level,
     lb = ci_lb,
     ub = ci_ub
   )
-  
-  ## Create and return the child S4 object
+
+  ## Create the bootstrapWaldCI object
   new(
     "bootstrapWaldCI",
-    
+
     ## Inherited slots from waldCI
     level = parent_ci@level,
-    mean  = parent_ci@mean,
-    sterr = parent_ci@sterr,
-    lb    = parent_ci@lb,
-    ub    = parent_ci@ub,
-    
+    mean = boot_mean,
+    sterr = boot_se,
+    lb = parent_ci@lb,
+    ub = parent_ci@ub,
+
     ## New slots
-    data           = data,
-    func           = func,
-    reps           = as.numeric(reps),
-    compute        = compute,
+    data = data,
+    func = func,
+    reps = as.numeric(reps),
+    compute = compute,
     boot_estimates = estimates
   )
 }
@@ -281,13 +354,19 @@ setGeneric(
 )
 
 #' @title Rebootstrap a bootstrapWaldCI Object
+#' 
+#' This method performs a new bootstrap using the original data and function stored 
+#' in the bootstrapWaldCI object.
 #'
-#' @param bootstrapWaldCI 
+#' @param bootstrapWaldCI An S4 object of class bootstrapWaldCI.
 #'
 #' @returns The updated S4 object with new confidence interval bounds, mean, standard error, and bootstrap estimates.
-setMethod("rebootstrap", "bootstrapWaldCI", function(object) {
+setMethod(
+  "rebootstrap",
+  "bootstrapWaldCI",
+  function(object) {
 
-    # Perform bootstrap again using the stored information
+    ## Perform bootstrap again using the stored information
     estimates <- bootstrapEstimates(
       data = object@data,
       func = object@func,
@@ -295,165 +374,163 @@ setMethod("rebootstrap", "bootstrapWaldCI", function(object) {
       compute = object@compute
     )
 
-    # Remove non-finite estimates
+    ## Remove non-finite estimates
     estimates <- estimates[is.finite(estimates)]
 
     if (length(estimates) < 2) {
       stop("At least two valid bootstrap estimates are required.")
-    }
+      }
 
-    # Calculate the new confidence interval
-    ci_bounds <- quantile(
-      estimates,
-      probs = c(
-        (1 - object@level) / 2,
-        1 - (1 - object@level) / 2
-      ),
-      names = FALSE
-    )
+    ## Recalculate the bootstrap mean and standard error
+    boot_mean <- mean(estimates)
+    boot_se <- sd(estimates)
 
-    # Construct a new parent waldCI object
-    new_ci <- waldCI(
-      level = object@level,
-      lb = ci_bounds[1],
-      ub = ci_bounds[2]
-    )
+    ## Calculate the critical value
+    z_value <- qnorm(1 - (1 - object@level) / 2)
 
-    # Update inherited slots
-    object@mean <- new_ci@mean
-    object@sterr <- new_ci@sterr
-    object@lb <- new_ci@lb
-    object@ub <- new_ci@ub
+    ## Calculate the new Wald confidence interval
+    ci_lb <- boot_mean - z_value * boot_se
+    ci_ub <- boot_mean + z_value * boot_se
 
-    # Update bootstrap estimates
+    ## Update the object
+    object@mean <- boot_mean
+    object@sterr <- boot_se
+    object@lb <- ci_lb
+    object@ub <- ci_ub
     object@boot_estimates <- estimates
-
-    # Validate the updated object
-    validObject(object)
-
+    
     return(object)
   }
 )
 ```
 
 ## b.
-
-### 1: Serial computation
+### Create a bootstrap confidence interval--ci1
 
 ```{r}
-## Create a bootstrap confidence interval using serial processing
-ci1 <- makeBootstrapCI(function(x) base::mean(x$y),
-                       ggplot2::diamonds,
-                       reps = 1000,
-                       compute = "serial"
-                       )
+ci1 <- makeBootstrapCI(
+  function(x) mean(x$y),
+  ggplot2::diamonds,
+  reps = 1000
+)
 
 ## Display the confidence interval
+cat("Original Bootstrap Confidence Interval:\n")
 ci1
 
 ## Perform bootstrap again
+cat("\nRebootstrap Confidence Interval:\n")
 rebootstrap(ci1)
 ```
 
-### 2: Parallel computation
-
+### Serial computation
 ```{r}
-## Create a bootstrap confidence interval using parallel processing
-ci1_parallel <- makeBootstrapCI(function(x) base::mean(x$y),
-                                ggplot2::diamonds,
-                                reps = 1000,
-                                compute = "parallel"
-                                )
+set.seed(506)
 
-## Display the confidence interval
-ci1_parallel
-
-## Perform bootstrap again
-rebootstrap(ci1_parallel)
-```
-
-### 3: Compare computation time
-
-```{r}
-## Measure the time for serial computation
-
-serial_time <- system.time({
-  ci_serial <- makeBootstrapCI(
-    function(x) base::mean(x$y),
+time_serial_b <- system.time({
+  ci1_serial <- makeBootstrapCI(
+    function(x) mean(x$y),
     ggplot2::diamonds,
     reps = 1000,
     compute = "serial"
   )
 })
+```
 
-# Measure the time for parallel computation
-parallel_time <- system.time({
-  ci_parallel <- makeBootstrapCI(
-    function(x) base::mean(x$y),
+### Parallel computation
+```{r}
+set.seed(506)
+
+time_parallel_b <- system.time({
+  ci1_parallel <- makeBootstrapCI(
+    function(x) mean(x$y),
     ggplot2::diamonds,
     reps = 1000,
     compute = "parallel"
   )
 })
+```
 
-# Display the computation times
-serial_time
-parallel_time
+### Display the results
+```{r}
+cat("Serial Bootstrap Confidence Interval:\n")
+ci1_serial
+
+cat("\nParallel Bootstrap Confidence Interval:\n")
+ci1_parallel
+
+
+## Rebootstrap both objects
+cat("\nSerial Rebootstrap Confidence Interval:\n")
+rebootstrap(ci1_serial)
+
+cat("\nParallel Rebootstrap Confidence Interval:\n")
+rebootstrap(ci1_parallel)
+
+
+## Compare computation times
+cat("\nSerial Computation Time:\n")
+time_serial_b
+
+cat("\nParallel Computation Time:\n")
+time_parallel_b
 ```
 
 Comparison and Comment:
 
-Time Results: The parallel method is slower than the serial method.
+The serial and parallel methods produce very similar bootstrap estimates and 95% confidence intervals.
 
-Why Parallel is Slower Here:
+The serial method gives a bootstrap mean of 5.734303 and a standard error of 0.005061, while the parallel method gives a bootstrap mean of 5.734638 and a standard error of 0.004747. The confidence intervals obtained from both methods are also very close.
 
-1.  Data Transfer Overhead: Unlike forking (which shares memory), the socket-based parallel approach (makeCluster on Windows) requires copying and sending the entire dataset and the supplied function to each of the worker nodes. Sending a large row dataset across 19 nodes takes significant time.
+However, the parallel method does not improve computational efficiency in this example. 
 
-2.  Lightweight Task: Calculating mean(x\$y) is an extremely fast operation. The time saved by parallelizing 1,000 simple mean() calculations is completely dwarfed by the heavy cost of creating the clusters, serializing the data, and aggregating the results back to the master node.
+The elapsed time is `r sprintf("%.2f", time_serial_b[["elapsed"]])` seconds for the serial method, compared with `r sprintf("%.2f", time_parallel_b[["elapsed"]])` seconds for the parallel method. Thus, the parallel method is slower than the serial method.
 
-3.  User vs. Elapsed Time: In the parallel run, the user time (CPU time used by the master process) was very small, but elapsed time was large. This indicates the master node was sitting idle, waiting for worker nodes to finish transferring data and computing.
+This may be because calculating the mean of the `y` variable is a relatively simple task. The overhead associated with creating and managing the parallel cluster can outweigh the computational benefits of distributing the bootstrap replications across multiple workers. Overall, both methods produce similar statistical results, but the serial method is more time-efficient for this particular task.
 
 ## c.
 
-### define function disCoef
-
+### define function dispCoef
 ```{r}
 #' dispCoef
+#' 
+#' This function fits a linear regression model and extracts the coefficient associated with disp.
 #'
 #' @param data A data frame containing the variables mpg, cyl, disp, and wt.
 #'
-#' @returns A single numeric value representing the coefficient of disp.
+#' @return A single numeric value representing the coefficient of disp.
 dispCoef <- function(data) {
-  # Fit the linear regression model
+  ## Fit the linear regression model
   model <- lm(mpg ~ cyl + disp + wt, data = data)
 
-  # Extract the coefficient associated with disp
+  ## Extract the coefficient associated with disp
   return(unname(coef(model)["disp"]))
 }
 ```
 
-### ci2
+### Create a bootstrap confidence interval--ci2
 
 ```{r}
-# Create a bootstrap confidence interval
 ci2 <- makeBootstrapCI(
   dispCoef,
   mtcars,
   reps = 1000
 )
 
-# Display the confidence interval
+## Display the confidence interval
+cat("Original Bootstrap Confidence Interval:\n")
 ci2
 
-# Perform bootstrap again
+## Perform bootstrap again
+cat("\nRebootstrap Confidence Interval:\n")
 rebootstrap(ci2)
 ```
 
-### compare the time
-
+### Serial computation
 ```{r}
-# Measure serial computation time
-serial_time <- system.time({
+set.seed(506)
+
+time_serial_c <- system.time({
   ci2_serial <- makeBootstrapCI(
     dispCoef,
     mtcars,
@@ -461,9 +538,13 @@ serial_time <- system.time({
     compute = "serial"
   )
 })
+```
 
-# Measure parallel computation time
-parallel_time <- system.time({
+### Parallel computation
+```{r}
+set.seed(506)
+
+time_parallel_c <- system.time({
   ci2_parallel <- makeBootstrapCI(
     dispCoef,
     mtcars,
@@ -471,25 +552,44 @@ parallel_time <- system.time({
     compute = "parallel"
   )
 })
+```
 
-# Display computation times
-serial_time
-parallel_time
+### Display the results
+```{r}
+cat("Serial Bootstrap Confidence Interval:\n")
+ci2_serial
+
+cat("\nParallel Bootstrap Confidence Interval:\n")
+ci2_parallel
+
+
+## Rebootstrap both objects
+cat("\nSerial Rebootstrap Confidence Interval:\n")
+rebootstrap(ci2_serial)
+
+cat("\nParallel Rebootstrap Confidence Interval:\n")
+rebootstrap(ci2_parallel)
+
+
+## Compare computation times
+cat("\nSerial Computation Time:\n")
+time_serial_c
+
+cat("\nParallel Computation Time:\n")
+time_parallel_c
 ```
 
 Comparison and Comment:
 
-Time Results: The parallel method is slower than the serial method.
+The serial and parallel methods produce very similar bootstrap estimates and 95% confidence intervals for the coefficient associated with disp. 
 
-Why Parallel is Slower Here:
+The serial method gives a bootstrap mean of 0.007528 and a standard error of 0.009193, while the parallel method gives a bootstrap mean of 0.007682 and a standard error of 0.009398. The confidence intervals obtained from both methods are also very close. Both intervals contain zero, suggesting that the estimated coefficient of disp is not significantly different from zero at the 5% significance level based on these bootstrap confidence intervals.
 
-1.  High prallel overhead and small data: mtcars is an extremely small dataset (32 rows). The time required to fit a simple linear model (lm) 1,000 times is very short. However, the process of creating the socket cluster (makeCluster), setting up independent random number streams (clusterSetRNGStream), distributing the function and data to the worker nodes, and collecting the results back to the master node introduces substantial fixed overhead.
+In terms of computational performance, the serial method is faster than the parallel method. 
 
-2.  Socket-based communication cost: Since the parallel backend uses sockets, it requires copying the data and environment to each separate R process. For fast, lightweight tasks, this data transfer and communication cost completely dwarfs the actual computation time.
+The elapsed time is only `r sprintf("%.2f", time_serial_c[["elapsed"]])` seconds for the serial method, compared with `r sprintf("%.2f", time_parallel_c[["elapsed"]])` seconds for the parallel method.
 
-3.  User vs. Elapsed Time: In the serial run, user time is close to elapsed time, meaning the CPU was actively working on the computation.
-
-In the parallel run, user time is extremely low while elapsed time is high. This indicates that the master R process spent almost no time computing; it spent 5.31 seconds merely waiting for the overhead of process creation, data distribution, and worker node synchronization to complete.
+This difference is likely due to the small size of the `mtcars` dataset and the relatively simple linear regression model. Each bootstrap replication requires very little computation, so the overhead associated with creating and managing the parallel cluster outweighs the benefits of parallel processing. Therefore, the serial method is more efficient for this particular task, even though both methods produce very similar statistical results.
 
 # Problem 3
 
@@ -592,7 +692,7 @@ print(running_time_a)
 # Extract the estimated coefficients for forum posts
 
 forum_coef_a <- sapply(models_a, function(m) {
-  fixef(m)["forum_posts_z"]
+  unname(fixef(m)["forum_posts_z"])
 })
 
 # Create a data frame of estimated coefficients
@@ -707,4 +807,4 @@ all.equal(
   tolerance = 1e-5
 )
 ```
-The parallel approach successfully reduced the total running time compared with the sequential approach in Part (a). The estimated coefficients from the two approaches are virtually identical across all six countries. The maximum difference is approximately 6.84 × 10^-7, and the `all.equal()` function returns TRUE. These results demonstrate that parallel processing substantially improves computational efficiency while maintaining equivalent model estimates.
+The parallel approach successfully reduced the total running time compared with the sequential approach in Part (a). The estimated coefficients from the two approaches are virtually identical across all six countries. The maximum difference is approximately `r format(max(abs(forum_coef_a - forum_coef_b)), scientific = TRUE, digits = 4)`, and the `all.equal()` function returns TRUE. These results demonstrate that parallel processing substantially improves computational efficiency while maintaining equivalent model estimates.
